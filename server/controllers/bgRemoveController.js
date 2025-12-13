@@ -1,77 +1,120 @@
-const fetch = require("node-fetch");
+// controllers/bgRemoveController.js
+
+const axios = require("axios");
+const fs = require("fs");
 require("dotenv").config();
-const apiKey = process.env.LIGHTX_API_KEY;
+
+const API_KEY = process.env.LIGHTX_API_KEY;
+const BASE_URL = "https://api.lightxeditor.com/external/api";
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 exports.removeBackground = async (req, res) => {
   try {
-    const { imageUrl, background } = req.body;
-    if (!imageUrl)
-      return res.status(400).json({ error: "imageUrl is required" });
+    if (!req.file) {
+      return res.status(400).json({ error: "Image file is required" });
+    }
 
-    // Step 1: Remove background
-    const removeResp = await fetch(
-      "https://api.lightxeditor.com/external/api/v2/remove-background",
+    const imagePath = req.file.path;
+    const fileSize = fs.statSync(imagePath).size;
+
+    if (fileSize > 5 * 1024 * 1024) {
+      return res.status(400).json({ error: "Image size must be under 5MB" });
+    }
+
+    /* ---------------- STEP 1: GET UPLOAD URL ---------------- */
+    const uploadUrlResp = await axios.post(
+      `${BASE_URL}/v2/uploadImageUrl`,
       {
-        method: "POST",
+        uploadType: "imageUrl",
+        size: fileSize,
+        contentType: req.file.mimetype,
+      },
+      {
         headers: {
           "Content-Type": "application/json",
-          "x-api-key": apiKey,
+          "x-api-key": API_KEY,
         },
-        body: JSON.stringify({
-          imageUrl,
-          background: background || "transparent",
-        }),
       }
     );
 
-    const removeData = await removeResp.json();
-    if (!removeData?.body?.orderId)
-      return res.status(500).json({ error: "Failed to start background removal" });
+    if (uploadUrlResp.data.statusCode !== 2000) {
+      return res.status(500).json({ error: "Failed to get upload URL" });
+    }
 
-    const orderId = removeData.body.orderId;
-    console.log("Background removal started. Order ID:", orderId);
+    const { uploadImage, imageUrl } = uploadUrlResp.data.body;
 
-    // Step 2: Poll order status
-    let maxRetries = 5;
-    let attempt = 0;
-    let finalOutput = null;
+    /* ---------------- STEP 2: UPLOAD IMAGE ---------------- */
+    const imageBuffer = fs.readFileSync(imagePath);
+    await axios.put(uploadImage, imageBuffer, {
+      headers: {
+        "Content-Type": req.file.mimetype,
+      },
+    });
 
-    while (attempt < maxRetries) {
-      attempt++;
-      await new Promise((r) => setTimeout(r, 3000)); // wait 3 sec
+    /* ---------------- STEP 3: REMOVE BACKGROUND ---------------- */
+    const removeResp = await axios.post(
+      `${BASE_URL}/v1/remove-background`,
+      {
+        imageUrl,
+        background: req.body.background || "transparent",
+      },
+      {
+        headers: {
+          "Content-Type": "application/json",
+          "x-api-key": API_KEY,
+        },
+      }
+    );
 
-      const statusResp = await fetch(
-        "https://api.lightxeditor.com/external/api/v2/order-status",
+    if (removeResp.data.statusCode !== 2000) {
+      return res.status(500).json({ error: "Background removal failed" });
+    }
+
+    const orderId = removeResp.data.body.orderId;
+
+    /* ---------------- STEP 4: POLL STATUS ---------------- */
+    let attempts = 0;
+    const maxRetries = 5;
+
+    while (attempts < maxRetries) {
+      attempts++;
+      await sleep(3000);
+
+      const statusResp = await axios.post(
+        `${BASE_URL}/v1/order-status`,
+        { orderId },
         {
-          method: "POST",
           headers: {
             "Content-Type": "application/json",
-            "x-api-key": apiKey,
+            "x-api-key": API_KEY,
           },
-          body: JSON.stringify({ orderId }),
         }
       );
 
-      const statusData = await statusResp.json();
-      console.log(`Polling status (attempt ${attempt}):`, statusData);
+      const status = statusResp.data.body;
 
-      if (statusData.body?.status === "active") {
-        finalOutput = statusData.body.output;
-        break;
-      } else if (statusData.body?.status === "failed" || statusData.status === "FAIL") {
+      if (status.status === "active") {
+        return res.json({
+          success: true,
+          resultUrl: status.output,
+          maskUrl: status.mask,
+        });
+      }
+
+      if (status.status === "failed") {
         return res.status(500).json({
           error: "Background removal failed",
-          details: statusData,
+          details: status,
         });
       }
     }
 
-    if (!finalOutput)
-      return res.status(500).json({ error: "Background removal not completed after max retries" });
-
-    res.json({ resultUrl: finalOutput });
-  } catch (err) {
-    console.error("BG remover error:", err);
-    res.status(500).json({ error: err.toString() });
+    return res.status(500).json({
+      error: "Processing timeout",
+    });
+  } catch (error) {
+    console.error("LightX error:", error.message);
+    res.status(500).json({ error: error.message });
   }
 };
